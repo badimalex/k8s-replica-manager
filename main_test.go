@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -135,5 +136,91 @@ func TestGetDeploymentNotFound(t *testing.T) {
 	expectedErr := "Deployment not found"
 	if got["error"] != expectedErr {
 		t.Errorf("ожидалось сообщение об ошибке %q, получено %q", expectedErr, got["error"])
+	}
+}
+
+func TestUpdateDeploymentInvalidReplicas(t *testing.T) {
+	tests := []struct {
+		name           string
+		body           string
+		expectedStatus int
+	}{
+		{
+			name:           "empty JSON object",
+			body:           `{}`,
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "replicas is null",
+			body:           `{"replicas":null}`,
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "negative replicas",
+			body:           `{"replicas":-1}`,
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "replicas is string",
+			body:           `{"replicas":"abc"}`,
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "malformed JSON",
+			body:           `{"replicas":`,
+			expectedStatus: http.StatusBadRequest,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. Инициализируем чистый фейковый клиент Kubernetes для каждого подтеста
+			fakeClient := fake.NewSimpleClientset()
+
+			// Инициализируем ваш обработчик с фейковым клиентом
+			// TODO: замените NewHandler(fakeClient) на ваш конструктор или структуру
+			// handler := NewHandler(fakeClient)
+			mux := http.NewServeMux()
+
+			mux.HandleFunc("PUT /deployments/{name}", updateDeploymentHandler(fakeClient, "default"))
+			// 2. Формируем PUT-запрос
+			req := httptest.NewRequest(http.MethodPut, "/deployments/my-app", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+
+			// 3. Вызываем тестируемый HTTP-хендлер
+			// TODO: замените UpdateDeployment на имя вашего метода
+			// handler.updateDeploymentHandler(rec, req)
+			mux.ServeHTTP(rec, req)
+
+			// 4. Проверяем HTTP-статус
+			if rec.Code != tc.expectedStatus {
+				t.Errorf("ожидался статус %d, получен %d", tc.expectedStatus, rec.Code)
+			}
+
+			// 5. Проверяем заголовок Content-Type
+			contentType := rec.Header().Get("Content-Type")
+			if !strings.HasPrefix(contentType, "application/json") {
+				t.Errorf("ожидался Content-Type application/json, получен %q", contentType)
+			}
+
+			// 6. Проверяем наличие непустого поля error в JSON-ответе
+			var respBody map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &respBody); err != nil {
+				t.Fatalf("не удалось распарсить тело ответа как JSON (%q): %v", rec.Body.String(), err)
+			}
+
+			errMsg, exists := respBody["error"]
+			if !exists {
+				t.Errorf("в ответе отсутствует поле 'error': %s", rec.Body.String())
+			} else if strErr, ok := errMsg.(string); !ok || strings.TrimSpace(strErr) == "" {
+				t.Errorf("поле 'error' должно быть непустой строкой, получено: %v", errMsg)
+			}
+
+			// 7. Гарантируем, что Kubernetes-клиент ни разу не вызывался
+			if actions := fakeClient.Actions(); len(actions) > 0 {
+				t.Errorf("ожидалось 0 вызовов Kubernetes-клиента, но было выполнено %d: %+v", len(actions), actions)
+			}
+		})
 	}
 }

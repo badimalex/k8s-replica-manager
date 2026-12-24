@@ -115,6 +115,79 @@ func getListenAddr(mode string) string {
 	}
 }
 
+type UpdateDeploymentRequest struct {
+	Replicas *int32 `json:"replicas"` // Используем указатель, чтобы отличить 0 от отсутствующего поля
+}
+
+func updateDeploymentHandler(client kubernetes.Interface, namespace string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		if name == "" {
+			writeJSONError(w, http.StatusBadRequest, "deployment name is required")
+			return
+		}
+
+		// Декодируем JSON-тело запроса
+		var req UpdateDeploymentRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid")
+			return
+		}
+		defer r.Body.Close()
+
+		// Проверяем, что поле replicas было передано (даже если оно равно 0)
+		if req.Replicas == nil || *req.Replicas < 0 {
+			writeJSONError(w, http.StatusBadRequest, "reeplicas invali")
+			return
+		}
+
+		// TODO: Здесь ваша логика обновления состояния (в БД, в памяти или в Kubernetes)
+
+		deploymentClient := client.AppsV1().Deployments(namespace)
+
+		scale, err := deploymentClient.GetScale(
+			r.Context(),
+			name,
+			metav1.GetOptions{},
+		)
+		if err != nil {
+			switch {
+			case apierrors.IsNotFound(err):
+				writeJSONError(w, http.StatusNotFound, "Deployment not found")
+			case apierrors.IsServiceUnavailable(err):
+				writeJSONError(w, http.StatusServiceUnavailable, "Kubernetes cluster is unavailable")
+			case apierrors.IsTimeout(err):
+				writeJSONError(w, http.StatusGatewayTimeout, "kubernetes api timeout")
+			default:
+				// Логируем реальную ошибку внутри, клиенту отдаем безопасный 500
+				log.Printf("internal error for %q: %v", name, err)
+				writeJSONError(w, http.StatusInternalServerError, "Internal server error")
+			}
+			return
+		}
+
+		scale.Spec.Replicas = *req.Replicas
+		upatedScale, err := deploymentClient.UpdateScale(
+			r.Context(),
+			name,
+			scale,
+			metav1.UpdateOptions{},
+		)
+		if err != nil {
+			log.Printf("internal error for %q: %v", name, err)
+			writeJSONError(w, http.StatusInternalServerError, "Internal server error")
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(DeploymentResponse{
+			Name:     name,
+			Replicas: upatedScale.Spec.Replicas,
+		})
+	}
+}
+
 func main() {
 	clientset, source, err := getKubeClient()
 
@@ -130,6 +203,7 @@ func main() {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /deployments/{name}", handleGetDeployment(clientset, namespace))
+	mux.HandleFunc("PUT /deployments/{name}", updateDeploymentHandler(clientset, namespace))
 
 	log.Println("Сервер запущен на " + addr)
 	if err := http.ListenAndServe(addr, mux); err != nil {

@@ -17,7 +17,7 @@ spec:
         app: teleport-api
     spec:
       containers:
-      - image: teleport-api:v2
+      - image: teleport-api:v3
         name: teleport-api
         ports:
         - containerPort: 8080
