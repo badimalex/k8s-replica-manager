@@ -6,6 +6,12 @@
 
 `PUT /deployments/{name}` updates the desired replica count of a Kubernetes Deployment in the `default` namespace. The request body must contain a non-negative integer `replicas`. Setting `replicas` to zero scales the Deployment down to zero replicas.
 
+`GET /deployments` returns a list of Deployments
+in the `default` namespace.
+
+`GET /healthz` verifies connectivity to the
+Kubernetes API and returns HTTP 200 on success
+or HTTP 503 on failure.
 ## Prerequisites
 
 Run the commands from the repository root.
@@ -15,6 +21,7 @@ Run the commands from the repository root.
 - `kind` to create the local Kubernetes cluster
 - `kubectl` to deploy the API and forward its port
 - `curl` to send the example requests
+- Helm to install and upgrade the API
 
 ## Testing
 
@@ -26,10 +33,10 @@ The unit tests use a fake Kubernetes client and run without a cluster. They chec
 
 ## Build
 
-Use the image tag specified in `deployment.yaml`.
+Use the image tag specified in `charts/teleport-api/values.yaml`.
 
 ```bash
-docker build -t teleport-api:v3 .
+docker build -t teleport-api:v10 .
 ```
 
 ## Deployment
@@ -37,64 +44,36 @@ docker build -t teleport-api:v3 .
 ### 1. Create a local cluster
 
 ```bash
-kind create cluster --name teleport-lab
-kubectl config current-context
+kind create cluster --name teleport-check
+kubectl config use-context kind-teleport-check
 ```
-
-Check that the active context is `kind-teleport-lab` before continuing.
 
 ### 2. Load the image
 
 ```bash
-kind load docker-image teleport-api:v3 --name teleport-lab
+kind load docker-image teleport-api:v10 --name teleport-check
 ```
 
-### 3. Configure access
-
-The API runs as the `teleport-api` ServiceAccount in the `default` namespace. The `deployment-reader` Role grants only `get` on Deployments in that namespace. The RoleBinding assigns this Role to the ServiceAccount.
-
-The `deployment-scaler` Role grants `get` and `update` on the `deployments/scale` subresource. The API can update the desired replica count without permission to modify the entire Deployment.
+### 3. Deploy the API
 
 ```bash
-kubectl create serviceaccount teleport-api -n default
-
-kubectl create role deployment-reader \
-  --verb=get \
-  --resource=deployments.apps \
-  -n default
-
-kubectl create rolebinding teleport-api-binding \
-  --role=deployment-reader \
-  --serviceaccount=default:teleport-api \
-  -n default
-
-kubectl create role deployment-scaler \
-  --verb=get,update \
-  --resource=deployments.apps/scale \
-  -n default
-
-kubectl create rolebinding teleport-api-scaler-binding \
-  --role=deployment-scaler \
-  --serviceaccount=default:teleport-api \
-  -n default
+helm upgrade --install teleport-api ./charts/teleport-api \
+  --namespace default \
+  --wait \
+  --timeout 120s
 ```
 
-Verify that the API can read a Deployment by name. The expected result is `yes`.
+The Helm chart creates the Deployment, Service,
+ServiceAccount, Role and RoleBinding.
+
+### 4. Verify deployment
 
 ```bash
-kubectl auth can-i get deployments \
-  --as=system:serviceaccount:default:teleport-api \
-  -n default
+kubectl get pods -l app=teleport-api
+kubectl get svc teleport-api
 ```
 
-### 4. Deploy the API
-
-Apply the manifest and wait up to 90 seconds for the rollout to finish.
-
-```bash
-kubectl apply -f deployment.yaml
-kubectl rollout status deployment/teleport-api --timeout=90s
-```
+The expected result is three running and ready API pods.
 
 ## Usage
 
@@ -103,7 +82,7 @@ kubectl rollout status deployment/teleport-api --timeout=90s
 Forward local port `18081` to port `8080` on a Pod managed by `teleport-api`. Keep this command running while you try the examples in a second terminal.
 
 ```bash
-kubectl port-forward deployment/teleport-api 18081:8080
+kubectl port-forward svc/teleport-api 18081:80
 ```
 
 ### Terminal 2 — Query the API
@@ -122,7 +101,7 @@ Expected response (selected headers)
 HTTP/1.1 200 OK
 Content-Type: application/json
 
-{"name":"teleport-api","replicas":1}
+{"name":"teleport-api","replicas":3}
 ```
 
 #### Scale a Deployment
@@ -138,7 +117,7 @@ Update its desired replica count:
 ```bash
 curl -i -X PUT http://localhost:18081/deployments/payments \
   -H "Content-Type: application/json" \
-  -d '{"replicas":1}'
+  -d '{"replicas":3}'
 ```
 
 Expected status: HTTP 200 OK.
@@ -155,7 +134,7 @@ Expected response (selected headers):
 HTTP/1.1 200 OK
 Content-Type: application/json
 
-{"name":"payments","replicas":1}
+{"name":"payments","replicas":3}
 ```
 
 Restore the original replica count:
@@ -197,6 +176,23 @@ Content-Type: application/json
 
 {"name":"teleport-demo","replicas":2}
 ```
+
+#### List Deployments
+
+```bash
+curl -i http://localhost:18081/deployments
+```
+
+Expected status: HTTP 200 OK.
+
+#### Health Check
+
+```bash
+curl -i http://localhost:18081/healthz
+```
+
+Expected status: HTTP 200 OK.
+
 ## Integration Testing
 
 The integration test requires a running Kubernetes cluster, a deployed API, and a Deployment named `payments` in the `default` namespace.

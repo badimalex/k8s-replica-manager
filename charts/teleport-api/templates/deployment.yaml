@@ -1,0 +1,37 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: teleport-api
+  name: teleport-api
+  namespace: default
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: teleport-api
+  strategy: {}
+  template:
+    metadata:
+      labels:
+        app: teleport-api
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+      - image: {{ .Values.image.repository }}:{{ .Values.image.tag }}
+        name: teleport-api
+        ports:
+        - containerPort: {{ .Values.containerPort }}
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 5
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: {{ .Values.containerPort }}
+          periodSeconds: 2
+          timeoutSeconds: 3
+        resources: {}
+      serviceAccountName: teleport-api
+status: {}

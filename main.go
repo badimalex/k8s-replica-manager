@@ -1,14 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -63,6 +67,71 @@ func handleGetDeployment(client kubernetes.Interface, namespace string) http.Han
 			Name:     deploy.Name,
 			Replicas: *deploy.Spec.Replicas,
 		})
+	}
+}
+
+func handleHealth(client kubernetes.Interface, namespace string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+
+		_, err := client.AppsV1().Deployments(namespace).List(
+			ctx,
+			metav1.ListOptions{},
+		)
+
+		if err != nil {
+			log.Printf("internal error for: %v", err)
+			writeJSONError(w, http.StatusServiceUnavailable, "Internal server error")
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode("OK")
+	}
+}
+
+func handleListDeployments(client kubernetes.Interface, namespace string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		list, err := client.AppsV1().Deployments(namespace).List(
+			r.Context(),
+			metav1.ListOptions{},
+		)
+		if err != nil {
+			switch {
+			case apierrors.IsNotFound(err):
+				writeJSONError(w, http.StatusNotFound, "Deployment not found")
+			case apierrors.IsServiceUnavailable(err):
+				writeJSONError(w, http.StatusServiceUnavailable, "Kubernetes cluster is unavailable")
+			case apierrors.IsTimeout(err):
+				writeJSONError(w, http.StatusGatewayTimeout, "kubernetes api timeout")
+			default:
+				// Логируем реальную ошибку внутри, клиенту отдаем безопасный 500
+				log.Printf("internal error for: %v", err)
+				writeJSONError(w, http.StatusInternalServerError, "Internal server error")
+			}
+			return
+		}
+
+		// Инициализируем пустой срез, чтобы при отсутствии деплойментов вернуть [], а не null.
+		result := make([]DeploymentResponse, 0, len(list.Items))
+		for _, d := range list.Items {
+			var replicas int32
+			if d.Spec.Replicas != nil {
+				replicas = *d.Spec.Replicas
+			}
+			result = append(result, DeploymentResponse{
+				Name:     d.Name,
+				Replicas: replicas,
+			})
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if err := json.NewEncoder(w).Encode(result); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
 	}
 }
 
@@ -189,6 +258,9 @@ func updateDeploymentHandler(client kubernetes.Interface, namespace string) http
 }
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	clientset, source, err := getKubeClient()
 
 	if err != nil {
@@ -204,10 +276,40 @@ func main() {
 
 	mux.HandleFunc("GET /deployments/{name}", handleGetDeployment(clientset, namespace))
 	mux.HandleFunc("PUT /deployments/{name}", updateDeploymentHandler(clientset, namespace))
+	mux.HandleFunc("GET /deployments", handleListDeployments(clientset, namespace))
 
-	log.Println("Сервер запущен на " + addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
-		log.Fatal(err)
+	mux.HandleFunc("/healthz", handleHealth(clientset, namespace))
+
+	srv := &http.Server{
+		Addr:    addr,
+		Handler: mux,
 	}
 
+	log.Println("Сервер запущен на " + addr)
+	// if err := http.ListenAndServe(addr, mux); err != nil {
+	// 	log.Fatal(err)
+	// }
+	go func() {
+		log.Println("Server started on :8080")
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("Listen error: %v", err)
+		}
+	}()
+
+	// 4. Блокируемся до получения сигнала завершения
+	<-ctx.Done()
+	log.Println("Shutting down gracefully...")
+
+	// 5. Даем активным запросам время (например, 10 секунд) на завершение
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("Forced shutdown: %v", err)
+	}
+
+	// 6. Здесь закрываем пулы соединений (БД, Redis, брокеры сообщений)
+	// db.Close()
+
+	log.Println("Server exited properly")
 }

@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: teleport-api
+  labels:
+    app: teleport-api
+spec:
+  type: ClusterIP
+  selector:
+    app: teleport-api
+  ports:
+    - name: http
+      protocol: TCP
+      port: {{ .Values.service.port }}
+      targetPort: {{ .Values.containerPort }}

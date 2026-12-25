@@ -1,0 +1,9 @@
+replicaCount: 3
+
+image:
+  repository: teleport-api
+  tag: "v10"
+
+containerPort: 8080
+service:
+  port: 80

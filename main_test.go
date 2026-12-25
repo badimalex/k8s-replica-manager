@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,7 +10,9 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // Вспомогательная функция для получения указателя на int32
@@ -220,6 +223,129 @@ func TestUpdateDeploymentInvalidReplicas(t *testing.T) {
 			// 7. Гарантируем, что Kubernetes-клиент ни разу не вызывался
 			if actions := fakeClient.Actions(); len(actions) > 0 {
 				t.Errorf("ожидалось 0 вызовов Kubernetes-клиента, но было выполнено %d: %+v", len(actions), actions)
+			}
+		})
+	}
+}
+
+func TestHandlers(t *testing.T) {
+	// Вспомогательная функция для создания тестовых объектов Deployment
+	makeDeployment := func(name string) *appsv1.Deployment {
+		return &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+			},
+		}
+	}
+
+	tests := []struct {
+		name           string
+		method         string
+		path           string
+		initialObjects []runtime.Object
+		injectK8sError bool
+		expectedStatus int
+		expectedBody   string // Ожидаемая подстрока или точный JSON
+		checkJSONArray bool   // Флаг для проверки длины JSON-массива
+		expectedCount  int
+	}{
+		// --- List Deployments ---
+		{
+			name:   "List Deployments: Два Deployment",
+			method: http.MethodGet,
+			path:   "/deployments", // Замените на ваш реальный путь
+			initialObjects: []runtime.Object{
+				makeDeployment("nginx-deployment"),
+				makeDeployment("redis-deployment"),
+			},
+			injectK8sError: false,
+			expectedStatus: http.StatusOK,
+			checkJSONArray: true,
+			expectedCount:  2,
+		},
+		{
+			name:           "List Deployments: Пустой список",
+			method:         http.MethodGet,
+			path:           "/deployments",
+			initialObjects: []runtime.Object{},
+			injectK8sError: false,
+			expectedStatus: http.StatusOK,
+			expectedBody:   "[]",
+		},
+		{
+			name:           "List Deployments: Ошибка Kubernetes",
+			method:         http.MethodGet,
+			path:           "/deployments",
+			initialObjects: []runtime.Object{},
+			injectK8sError: true,
+			expectedStatus: http.StatusInternalServerError,
+		},
+
+		// --- Health Check ---
+		{
+			name:           "Health Check: Kubernetes доступен",
+			method:         http.MethodGet,
+			path:           "/healthz", // Замените на ваш реальный путь
+			initialObjects: []runtime.Object{},
+			injectK8sError: false,
+			expectedStatus: http.StatusOK,
+		},
+		{
+			name:           "Health Check: Kubernetes недоступен",
+			method:         http.MethodGet,
+			path:           "/healthz",
+			initialObjects: []runtime.Object{},
+			injectK8sError: true,
+			expectedStatus: http.StatusServiceUnavailable,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. Инициализируем фейковый клиент K8s с начальными объектами
+			clientset := fake.NewSimpleClientset(tc.initialObjects...)
+
+			// 2. Если сценарий требует ошибки API, добавляем Reactor
+			if tc.injectK8sError {
+				clientset.PrependReactor("*", "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("kubernetes api unavailable")
+				})
+			}
+
+			// 3. Инициализируем ваш сервер/роутер с фейковым клиентом
+			// ЗАМЕНИТЕ на вашу функцию инициализации обработчиков!
+			mux := http.NewServeMux()
+
+			mux.HandleFunc("GET /deployments", handleListDeployments(clientset, "default"))
+
+			mux.HandleFunc("/healthz", handleHealth(clientset, "default"))
+
+			// 4. Формируем и выполняем HTTP-запрос
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+
+			// 5. Проверяем HTTP-статус
+			if rec.Code != tc.expectedStatus {
+				t.Errorf("ожидался статус %d, получен %d (тело ответа: %s)", tc.expectedStatus, rec.Code, rec.Body.String())
+			}
+
+			// 6. Проверяем тело ответа (если задано)
+			body := strings.TrimSpace(rec.Body.String())
+
+			if tc.expectedBody != "" && body != tc.expectedBody {
+				t.Errorf("ожидалось тело %q, получено %q", tc.expectedBody, body)
+			}
+
+			if tc.checkJSONArray {
+				var items []any
+				if err := json.Unmarshal(rec.Body.Bytes(), &items); err != nil {
+					t.Fatalf("ошибка парсинга JSON: %v", err)
+				}
+				if len(items) != tc.expectedCount {
+					t.Errorf("ожидалось элементов в JSON: %d, получено: %d", tc.expectedCount, len(items))
+				}
 			}
 		})
 	}
